@@ -29,16 +29,18 @@ from typing import Iterable
 
 
 TOOL_CHANGE_RE = re.compile(r"^\s*T(\d+)\s*(?:;.*)?$")
+MANUAL_TOOL_CHANGE_RE = re.compile(r"^\s*;\s*MANUAL_TOOL_CHANGE\s+T(\d+)\b", re.IGNORECASE)
+MATERIAL_TRANSITION_RE = re.compile(r"^\s*;\s*material\s*:\s*(.*?)\s*->\s*(.*?)\s*$", re.IGNORECASE)
 LAYER_MARKER_RE = re.compile(
     r"^\s*;\s*(?:"
     r"LAYER_CHANGE|"
-    r"LAYER\s*[:=]|"
+    r"LAYER\s*[:=]\s*\d+|"
     r"layer\s+num/|"
     r"Z\s*[:=]"
     r")",
     re.IGNORECASE,
 )
-HEADER_LIST_RE = re.compile(r"^\s*;\s*([^=]+?)\s*=\s*(.*)\s*$")
+HEADER_LIST_RE = re.compile(r"^\s*;\s*([^:=]+?)\s*[:=]\s*(.*?)\s*$")
 
 
 @dataclass(frozen=True)
@@ -51,6 +53,26 @@ class Settings:
     restore_percent: int
     apply_to_initial_tool: bool
     dry_run: bool
+
+
+def normalize_material(value: str) -> str:
+    return value.strip().strip('"').strip("'").lower()
+
+
+def material_matches(material: str, targets: set[str]) -> bool:
+    material_norm = normalize_material(material)
+    if not material_norm:
+        return False
+    for target in targets:
+        target_norm = normalize_material(target)
+        if (
+            material_norm == target_norm
+            or material_norm.startswith(target_norm + "-")
+            or material_norm.startswith(target_norm + "_")
+            or target_norm in material_norm.split()
+        ):
+            return True
+    return False
 
 
 def parse_args(argv: list[str]) -> Settings:
@@ -69,7 +91,7 @@ def parse_args(argv: list[str]) -> Settings:
         "--target-material",
         action="append",
         default=[],
-        help="Filament material/type to target from the G-code header, e.g. PLA. Can be repeated.",
+        help="Filament material/type to target from the G-code header or material transition comments, e.g. PLA. Can be repeated.",
     )
     parser.add_argument("--layers", type=int, default=1, help="Number of printed layers to slow after a matching transition")
     parser.add_argument("--speed-percent", type=int, required=True, help="Temporary M220 speed percentage")
@@ -79,7 +101,7 @@ def parse_args(argv: list[str]) -> Settings:
         action="store_true",
         help="Also apply the override when the target filament is the first tool used in the file",
     )
-    parser.add_argument("--dry-run", action="store_true", help="Print summary but do not modify the file")
+    parser.add_argument("--dry-run", action="store_true", help="Print a summary without modifying the file")
     args = parser.parse_args(argv)
 
     if args.layers < 1:
@@ -94,7 +116,7 @@ def parse_args(argv: list[str]) -> Settings:
     return Settings(
         path=args.gcode,
         target_tools=set(args.target_tool),
-        target_materials={m.strip().lower() for m in args.target_material if m.strip()},
+        target_materials={normalize_material(m) for m in args.target_material if normalize_material(m)},
         layers=args.layers,
         speed_percent=args.speed_percent,
         restore_percent=args.restore_percent,
@@ -104,9 +126,9 @@ def parse_args(argv: list[str]) -> Settings:
 
 
 def split_header_values(value: str) -> list[str]:
-    # Orca/Prusa-style headers often serialize vector config values as semicolon-separated lists.
-    # Strip quotes and whitespace but keep the original order because it maps to logical tool order.
-    return [part.strip().strip('"') for part in value.split(";")]
+    # Orca G-code headers may use semicolon-separated or comma-separated vectors.
+    sep = ";" if ";" in value else ","
+    return [part.strip().strip('"') for part in value.split(sep)]
 
 
 def material_tool_map(lines: Iterable[str]) -> dict[int, str]:
@@ -114,9 +136,11 @@ def material_tool_map(lines: Iterable[str]) -> dict[int, str]:
     for line in lines:
         match = HEADER_LIST_RE.match(line)
         if not match:
+            if line and not line.lstrip().startswith(";"):
+                break
             continue
         key = match.group(1).strip().lower().replace(" ", "_")
-        if key == "filament_type":
+        if key in {"filament_type", "filament_types"}:
             return {i: value for i, value in enumerate(split_header_values(match.group(2))) if value}
         # Stop scanning once real G-code starts; config header is normally at the top.
         if line and not line.lstrip().startswith(";"):
@@ -129,7 +153,7 @@ def resolve_target_tools(lines: list[str], settings: Settings) -> set[int]:
     if settings.target_materials:
         mapping = material_tool_map(lines)
         for tool, material in mapping.items():
-            if material.strip().lower() in settings.target_materials:
+            if material_matches(material, settings.target_materials):
                 targets.add(tool)
     return targets
 
@@ -140,7 +164,20 @@ def is_layer_marker(line: str) -> bool:
 
 def tool_change(line: str) -> int | None:
     match = TOOL_CHANGE_RE.match(line)
-    return int(match.group(1)) if match else None
+    if match:
+        return int(match.group(1))
+    match = MANUAL_TOOL_CHANGE_RE.match(line)
+    if match:
+        return int(match.group(1))
+    return None
+
+
+def material_transition_target(line: str, target_materials: set[str]) -> bool:
+    match = MATERIAL_TRANSITION_RE.match(line)
+    if not match:
+        return False
+    new_material = match.group(2)
+    return material_matches(new_material, target_materials)
 
 
 def override_start_block(speed_percent: int) -> list[str]:
@@ -159,14 +196,12 @@ def override_end_block(restore_percent: int) -> list[str]:
 
 def apply_transition_overrides(lines: list[str], settings: Settings) -> tuple[list[str], int, set[int]]:
     target_tools = resolve_target_tools(lines, settings)
-    if not target_tools:
-        return lines, 0, target_tools
-
     output: list[str] = []
     active = False
     transition_layers_seen = 0
     previous_tool: int | None = None
     changes = 0
+    pending_material_match = False
 
     for line in lines:
         if active and is_layer_marker(line):
@@ -178,13 +213,22 @@ def apply_transition_overrides(lines: list[str], settings: Settings) -> tuple[li
 
         output.append(line)
 
+        # Some Orca/Elegoo single-extruder manual-swap G-code exposes the target material
+        # in a comment before the commented MANUAL_TOOL_CHANGE marker.
+        if settings.target_materials and material_transition_target(line, settings.target_materials):
+            pending_material_match = True
+            continue
+
         new_tool = tool_change(line)
         if new_tool is None:
             continue
 
         is_initial_tool = previous_tool is None
         switched_tool = previous_tool is not None and previous_tool != new_tool
-        should_apply = new_tool in target_tools and (switched_tool or (is_initial_tool and settings.apply_to_initial_tool))
+        matches_tool = new_tool in target_tools
+        should_apply = (matches_tool or pending_material_match) and (
+            switched_tool or pending_material_match or (is_initial_tool and settings.apply_to_initial_tool)
+        )
 
         if should_apply:
             if active:
@@ -195,6 +239,7 @@ def apply_transition_overrides(lines: list[str], settings: Settings) -> tuple[li
             changes += 1
 
         previous_tool = new_tool
+        pending_material_match = False
 
     if active:
         output.extend(override_end_block(settings.restore_percent))
@@ -219,8 +264,9 @@ def main(argv: list[str]) -> int:
 
     print(
         "filament_transition_overrides: "
-        f"target_tools={sorted(target_tools)} layers={settings.layers} "
-        f"speed={settings.speed_percent}% restore={settings.restore_percent}% changes={changes}"
+        f"target_tools={sorted(target_tools)} target_materials={sorted(settings.target_materials)} "
+        f"layers={settings.layers} speed={settings.speed_percent}% "
+        f"restore={settings.restore_percent}% changes={changes}"
     )
 
     if changes == 0 or settings.dry_run:
